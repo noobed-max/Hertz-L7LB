@@ -1,0 +1,17 @@
+[package]
+name = "pingora-bench-proxy"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+async-trait = "0.1"
+env_logger = "0.11"
+log = "0.4"
+
+# Pingora 0.8.0 — pins sfv = "0.10.4" internally, fixing the sfv 0.14.0
+# API-break (parse_list removed) that caused the 0.4.0 build to fail.
+# MSRV for 0.8.0 is Rust 1.84; the Dockerfile uses rust:1.87-bookworm.
+pingora-core = { git = "https://github.com/cloudflare/pingora", tag = "0.8.0" }
+pingora-http = { git = "https://github.com/cloudflare/pingora", tag = "0.8.0" }
+pingora-load-balancing = { git = "https://github.com/cloudflare/pingora", tag = "0.8.0" }
+pingora-proxy = { git = "https://github.com/cloudflare/pingora", tag = "0.8.0" }

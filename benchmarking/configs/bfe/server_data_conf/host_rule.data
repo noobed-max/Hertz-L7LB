@@ -1,0 +1,15 @@
+{
+    "Version": "bench",
+    "DefaultProduct": "bench_product",
+    "Hosts": {
+        "benchTag": [
+            "localhost",
+            "127.0.0.1"
+        ]
+    },
+    "HostTags": {
+        "bench_product": [
+            "benchTag"
+        ]
+    }
+}

@@ -1,14 +1,82 @@
 [package]
-name = "Hertz-L7LB"
+name = "hertz-l7lb"
 version = "0.1.0"
-edition = "2024"
+edition = "2021"
+description = "Ultra-low-latency Layer 7 load balancer in Rust"
+license = "Apache-2.0"
 
 [dependencies]
-tokio = { version = "1.49.0",  features = ["full"] }
-hyper = { version = "1.8.1", features = ["full"] }
-hyper-util = {version="0.1.19", features = ["full"] }
-bytes = "1.11.0"
-tracing = "0.1.44"
-http-body-util = "0.1.3"
-tracing-subscriber = { version ="0.3.22" , features = ["env-filter"] }
-socket2 = "0.6.2"
+# Core Runtime
+tokio = { version = "1", features = ["full", "parking_lot"] }
+hyper = { version = "1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["full"] }
+http-body-util = "0.1"
+bytes = "1"
+http = "1"
+
+# Performance allocator
+mimalloc = { version = "0.1", default-features = false }
+
+# Socket control
+socket2 = { version = "0.5", features = ["all"] }
+nix = { version = "0.29", features = ["sched", "net"] }
+core_affinity = "0.8"
+num_cpus = "1"
+
+# Zero-copy / lock-free concurrency
+arc-swap = "1"
+dashmap = "6"
+crossbeam = "0.8"
+parking_lot = "0.12"
+smallvec = "1"
+ahash = "0.8"
+
+# Configuration
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+notify = "6"
+
+# Routing expression engine
+regex = "1"
+
+# Rate limiting
+governor = "0.6"
+
+# Telemetry
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tracing-opentelemetry = "0.28"
+opentelemetry = "0.27"
+opentelemetry_sdk = { version = "0.27", features = ["rt-tokio"] }
+opentelemetry-otlp = { version = "0.27", features = ["grpc-tonic"] }
+
+# Metrics
+metrics = "0.24"
+metrics-exporter-prometheus = "0.16"
+
+# Error handling
+thiserror = "2"
+anyhow = "1"
+
+# Misc
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tokio-test = "0.4"
+criterion = { version = "0.5", features = ["async_tokio"] }
+toml = "0.8"  # needed by integration tests for config parsing
+
+[[bench]]
+name = "balancer_bench"
+harness = false
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.bench]
+inherits = "release"
+debug = true

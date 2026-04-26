@@ -1,0 +1,73 @@
+# =============================================================================
+# Hertz-L7LB Benchmarking Suite — Docker Compose
+#
+# Volume paths are controlled by DOCKER_DATA_PATH in .env
+# Set it by running: ./scripts/setup_storage.sh --path /your/drive/path
+#
+# Services:
+#   - backend-1/2/3 : Nginx backends (shared by all LBs)
+#   - bfe            : BFE official image  [profile: bfe]
+#   - pingora        : Pingora proxy       [profile: pingora]
+# =============================================================================
+
+services:
+  # ─── Backend Servers ─────────────────────────────────────────────────
+  backend-1:
+    image: nginx:alpine
+    container_name: bench-backend-1
+    network_mode: host
+    volumes:
+      - ./configs/backend/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./configs/backend/index.html:/usr/share/nginx/html/index.html:ro
+    command: >
+      sh -c "sed 's/listen 80 reuseport/listen 8081 reuseport/' /etc/nginx/nginx.conf > /tmp/nginx.conf && nginx -c /tmp/nginx.conf -g 'daemon off;'"
+    restart: unless-stopped
+
+  backend-2:
+    image: nginx:alpine
+    container_name: bench-backend-2
+    network_mode: host
+    volumes:
+      - ./configs/backend/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./configs/backend/index.html:/usr/share/nginx/html/index.html:ro
+    command: >
+      sh -c "sed 's/listen 80 reuseport/listen 8082 reuseport/' /etc/nginx/nginx.conf > /tmp/nginx.conf && nginx -c /tmp/nginx.conf -g 'daemon off;'"
+    restart: unless-stopped
+
+  backend-3:
+    image: nginx:alpine
+    container_name: bench-backend-3
+    network_mode: host
+    volumes:
+      - ./configs/backend/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./configs/backend/index.html:/usr/share/nginx/html/index.html:ro
+    command: >
+      sh -c "sed 's/listen 80 reuseport/listen 8083 reuseport/' /etc/nginx/nginx.conf > /tmp/nginx.conf && nginx -c /tmp/nginx.conf -g 'daemon off;'"
+    restart: unless-stopped
+
+  # ─── BFE (Baidu) ─────────────────────────────────────────────────────
+  bfe:
+    image: bfenetworks/bfe
+    container_name: bench-bfe
+    network_mode: host
+    volumes:
+      - ./configs/bfe:/home/work/bfe/conf:ro
+      - ${DOCKER_DATA_PATH:-/tmp/bench-docker}/docker-volumes/bfe-logs:/home/work/bfe/log
+    profiles:
+      - bfe
+    restart: unless-stopped
+
+  # ─── Pingora (Cloudflare) ────────────────────────────────────────────
+  pingora:
+    build:
+      context: ./configs/pingora
+      dockerfile: Dockerfile
+      cache_from:
+        - type=local,src=${DOCKER_DATA_PATH:-/tmp/bench-docker}/docker-build-cache
+    container_name: bench-pingora
+    network_mode: host
+    volumes:
+      - ${DOCKER_DATA_PATH:-/tmp/bench-docker}/docker-volumes/pingora-logs:/var/log/pingora
+    profiles:
+      - pingora
+    restart: unless-stopped

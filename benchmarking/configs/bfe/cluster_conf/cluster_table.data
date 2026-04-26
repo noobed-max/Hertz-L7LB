@@ -1,0 +1,27 @@
+{
+    "Config": {
+        "bench_cluster": {
+            "bench.local": [
+                {
+                    "Addr": "127.0.0.1",
+                    "Name": "backend-1",
+                    "Port": 8081,
+                    "Weight": 10
+                },
+                {
+                    "Addr": "127.0.0.1",
+                    "Name": "backend-2",
+                    "Port": 8082,
+                    "Weight": 10
+                },
+                {
+                    "Addr": "127.0.0.1",
+                    "Name": "backend-3",
+                    "Port": 8083,
+                    "Weight": 10
+                }
+            ]
+        }
+    },
+    "Version": "bench"
+}

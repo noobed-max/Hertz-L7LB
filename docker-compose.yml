@@ -1,0 +1,50 @@
+# Hertz-L7LB Docker Compose
+# Starts Jaeger (OTel tracing), Prometheus, and backend servers.
+
+services:
+  # --- Observability Stack ---
+  jaeger:
+    image: jaegertracing/all-in-one:latest
+    ports:
+      - "16686:16686"   # Jaeger UI
+      - "4317:4317"     # OTLP gRPC endpoint
+      - "4318:4318"     # OTLP HTTP endpoint
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+
+  prometheus:
+    image: prom/prometheus:latest
+    ports:
+      - "9091:9090"     # Prometheus UI (9091 to avoid conflict with admin_addr)
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+    depends_on:
+      - jaeger
+
+  # --- Backend Test Servers ---
+  backend-1:
+    image: python:3.12-slim
+    command: python /app/backend.py 8080
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./python-test-server:/app
+    network_mode: host
+
+  backend-2:
+    image: python:3.12-slim
+    command: python /app/backend.py 8081
+    ports:
+      - "8081:8081"
+    volumes:
+      - ./python-test-server:/app
+    network_mode: host
+
+  backend-3:
+    image: python:3.12-slim
+    command: python /app/backend.py 8082
+    ports:
+      - "8082:8082"
+    volumes:
+      - ./python-test-server:/app
+    network_mode: host

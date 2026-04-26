@@ -1,0 +1,10 @@
+{
+    "Clusters": {
+        "bench_cluster": {
+            "GSLB_BLACKHOLE": 0,
+            "bench.local": 100
+        }
+    },
+    "Hostname": "",
+    "Ts": "0"
+}

@@ -1,0 +1,11 @@
+{
+    "Version": "bench",
+    "ProductRule": {
+        "bench_product": [
+            {
+                "Cond": "default_t()",
+                "ClusterName": "bench_cluster"
+            }
+        ]
+    }
+}

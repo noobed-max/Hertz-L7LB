@@ -1,0 +1,68 @@
+# Hertz-L7LB Configuration
+# Hot-reloadable: edit this file while the LB is running and changes
+# take effect immediately (zero-downtime) via ArcSwap atomic pointer swap.
+
+[server]
+listen_addr = "0.0.0.0:3000"
+workers = 4                     # Number of worker threads (default: CPU count)
+admin_addr = "0.0.0.0:9090"    # Prometheus metrics at /metrics
+
+# ─── Routes ──────────────────────────────────────────────────────────────────
+# Routes are evaluated top-to-bottom. First match wins.
+# Each route has a matcher (path_prefix or expression), a load balancing
+# strategy, and a list of backend servers.
+
+[[routes]]
+name = "api"
+path_prefix = "/api"
+strategy = "peak_ewma"          # Best for heterogeneous backends
+
+[[routes.backends]]
+addr = "127.0.0.1:8081"
+weight = 1
+
+[[routes.backends]]
+addr = "127.0.0.1:8082"
+weight = 1
+
+# Expression-based routing example:
+# Routes POST requests to /upload to a dedicated backend pool
+[[routes]]
+name = "upload"
+expression = "method:POST AND path:/upload"
+strategy = "least_conn"
+
+[[routes.backends]]
+addr = "127.0.0.1:8083"
+weight = 1
+
+# Catch-all route for everything else
+[[routes]]
+name = "default"
+path_prefix = "/"
+strategy = "round_robin"
+
+[[routes.backends]]
+addr = "127.0.0.1:8080"
+weight = 1
+
+# ─── Health Checks ───────────────────────────────────────────────────────────
+[health_check]
+interval_secs = 10              # Probe every 10 seconds
+timeout_ms = 3000               # 3 second timeout per probe
+failure_threshold = 5           # 5 consecutive failures → unhealthy
+path = "/health"                # Health check endpoint on backends
+
+# ─── Rate Limiting ───────────────────────────────────────────────────────────
+[rate_limit]
+strategy = "token_bucket"       # "token_bucket", "fixed_window", or "none"
+limit = 100                     # 100 requests per second
+window_secs = 60                # Window for fixed_window strategy
+burst = 150                     # Max burst capacity for token_bucket
+
+# ─── Telemetry ───────────────────────────────────────────────────────────────
+[telemetry]
+otel_enabled = false            # Set to true + provide endpoint to enable
+# otel_endpoint = "http://localhost:4317"
+prometheus_enabled = true
+sample_rate = 0.1               # Sample 10% of traces (1.0 = all)
