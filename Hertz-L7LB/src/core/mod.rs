@@ -78,12 +78,27 @@ impl Drop for ConnectionGuard {
     }
 }
 
+/// Read access to request headers, independent of how they were parsed.
+///
+/// The epoll engine routes on hyper's `HeaderMap`; the io_uring engine routes on header byte
+/// ranges inside its read buffer. Both implement this trait so routing code is shared.
+pub trait HeaderLookup {
+    /// Returns the value of the first header named `name` (case-insensitive), if it is UTF-8.
+    fn header(&self, name: &str) -> Option<&str>;
+}
+
+impl HeaderLookup for hyper::HeaderMap {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.get(name).and_then(|v| v.to_str().ok())
+    }
+}
+
 /// Per-request context built once with borrowed data.
 /// Used by the routing expression engine and load balancer.
 pub struct RequestContext<'a> {
     pub method: &'a str,
     pub path: &'a str,
-    pub headers: &'a hyper::HeaderMap,
+    pub headers: &'a dyn HeaderLookup,
     pub client_ip: IpAddr,
     pub request_id: uuid::Uuid,
     pub start_time: Instant,
@@ -91,9 +106,7 @@ pub struct RequestContext<'a> {
 
 impl<'a> RequestContext<'a> {
     pub fn header_value(&self, name: &str) -> Option<&'a str> {
-        self.headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
+        self.headers.header(name)
     }
 
     pub fn query_param(&self, name: &str) -> Option<&'a str> {

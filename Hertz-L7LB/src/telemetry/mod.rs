@@ -1,4 +1,5 @@
 pub mod metrics;
+pub mod propagation;
 
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 use tracing::info;
@@ -71,13 +72,16 @@ fn init_otel_pipeline(
         .with_endpoint(endpoint)
         .build()?;
 
-    let sampler = if sample_rate >= 1.0 {
+    // Respect the caller's sampling decision when a `traceparent` arrives; sample root traces
+    // at `sample_rate`.
+    let root_sampler = if sample_rate >= 1.0 {
         Sampler::AlwaysOn
     } else if sample_rate <= 0.0 {
         Sampler::AlwaysOff
     } else {
         Sampler::TraceIdRatioBased(sample_rate)
     };
+    let sampler = Sampler::ParentBased(Box::new(root_sampler));
 
     let provider = trace::TracerProvider::builder()
         .with_batch_exporter(exporter, opentelemetry_sdk::runtime::Tokio)
@@ -89,6 +93,11 @@ fn init_otel_pipeline(
         .build();
 
     let tracer = provider.tracer("hertz-l7lb");
+
+    // W3C trace context: extract `traceparent`/`tracestate` from clients, inject into backends.
+    opentelemetry::global::set_text_map_propagator(
+        opentelemetry_sdk::propagation::TraceContextPropagator::new(),
+    );
 
     // Set the global provider so shutdown can flush spans
     opentelemetry::global::set_tracer_provider(provider);

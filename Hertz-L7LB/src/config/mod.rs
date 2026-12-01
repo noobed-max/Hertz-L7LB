@@ -19,13 +19,47 @@ pub struct Config {
     pub telemetry: TelemetryConfig,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct ServerConfig {
     pub listen_addr: SocketAddr,
     /// Number of worker threads. Defaults to number of CPU cores.
     pub workers: Option<usize>,
     /// Admin API listen address for metrics/health endpoints.
     pub admin_addr: Option<SocketAddr>,
+    /// I/O engine for the data plane.
+    #[serde(default)]
+    pub engine: Engine,
+    /// Close an idle keep-alive client connection after this long.
+    #[serde(default = "default_idle_timeout_ms")]
+    pub idle_timeout_ms: u64,
+    /// Time allowed to receive a complete request head once its first byte arrives.
+    #[serde(default = "default_header_timeout_ms")]
+    pub header_timeout_ms: u64,
+    /// Time allowed to establish a TCP connection to a backend.
+    #[serde(default = "default_upstream_connect_timeout_ms")]
+    pub upstream_connect_timeout_ms: u64,
+    /// Time allowed between bytes from a backend before the request fails.
+    #[serde(default = "default_upstream_timeout_ms")]
+    pub upstream_timeout_ms: u64,
+    /// Idle keep-alive connections kept per backend, per worker thread (io_uring engine).
+    #[serde(default = "default_max_idle_upstream")]
+    pub max_idle_upstream_per_backend: usize,
+    /// Open connections (idle and in use) per backend, per worker thread (io_uring engine).
+    /// Requests beyond this wait for a free connection instead of stampeding the backend.
+    #[serde(default = "default_max_upstream")]
+    pub max_upstream_per_backend: usize,
+}
+
+/// Data-plane I/O engine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Engine {
+    /// io_uring via tokio-uring: thread-per-core, zero-copy body relay (Linux 5.11+).
+    /// Falls back to `Epoll` at startup if io_uring is unavailable.
+    #[default]
+    IoUring,
+    /// Tokio's epoll reactor with hyper; portable fallback.
+    Epoll,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -82,7 +116,7 @@ pub struct RateLimitConfig {
     pub burst: u32,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct TelemetryConfig {
     /// Enable OpenTelemetry OTLP export.
     #[serde(default)]
@@ -98,6 +132,25 @@ pub struct TelemetryConfig {
 }
 
 // --- Defaults ---
+
+fn default_idle_timeout_ms() -> u64 {
+    60_000
+}
+fn default_header_timeout_ms() -> u64 {
+    10_000
+}
+fn default_upstream_connect_timeout_ms() -> u64 {
+    1_000
+}
+fn default_upstream_timeout_ms() -> u64 {
+    30_000
+}
+fn default_max_idle_upstream() -> usize {
+    256
+}
+fn default_max_upstream() -> usize {
+    256
+}
 
 fn default_strategy() -> String {
     "round_robin".to_string()
@@ -279,18 +332,26 @@ otel_endpoint = "http://localhost:4317"
 
     #[test]
     fn test_reject_empty_routes() {
-        let config = Config {
-            server: ServerConfig {
-                listen_addr: "0.0.0.0:3000".parse().unwrap(),
-                workers: None,
-                admin_addr: None,
-            },
-            routes: vec![],
-            health_check: HealthCheckConfig::default(),
-            rate_limit: RateLimitConfig::default(),
-            telemetry: TelemetryConfig::default(),
-        };
+        let config: Config =
+            toml::from_str("routes = []\n[server]\nlisten_addr = \"0.0.0.0:3000\"\n").unwrap();
         assert!(validate_config(&config).is_err());
+    }
+
+    #[test]
+    fn test_engine_and_timeout_defaults() {
+        let config: Config = toml::from_str(
+            "[server]\nlisten_addr = \"0.0.0.0:3000\"\n[[routes]]\nname = \"r\"\n\
+             [[routes.backends]]\naddr = \"127.0.0.1:8080\"\n",
+        )
+        .unwrap();
+        assert_eq!(config.server.engine, Engine::IoUring);
+        assert_eq!(config.server.upstream_connect_timeout_ms, 1_000);
+        let epoll: Config = toml::from_str(
+            "[server]\nlisten_addr = \"0.0.0.0:3000\"\nengine = \"epoll\"\n[[routes]]\n\
+             name = \"r\"\n[[routes.backends]]\naddr = \"127.0.0.1:8080\"\n",
+        )
+        .unwrap();
+        assert_eq!(epoll.server.engine, Engine::Epoll);
     }
 
     #[test]

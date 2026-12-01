@@ -7,6 +7,7 @@ use crate::backend::BackendPool;
 use crate::balancer::LoadBalancer;
 use crate::core::RequestContext;
 use crate::router::matcher::RouteMatcher;
+use crate::telemetry::metrics::RouteMetrics;
 
 /// A single route: a matcher + backend pool + balancer strategy.
 pub struct Route {
@@ -14,6 +15,8 @@ pub struct Route {
     pub matcher: RouteMatcher,
     pub pool: Arc<BackendPool>,
     pub balancer: Box<dyn LoadBalancer>,
+    /// Pre-registered metric handles for this route.
+    pub metrics: RouteMetrics,
 }
 
 /// The routing table. Evaluated top-to-bottom — first match wins.
@@ -93,12 +96,14 @@ mod tests {
                 matcher: RouteMatcher::PathPrefix("/api".to_string()),
                 pool: pool_api,
                 balancer: Box::new(RoundRobin),
+                metrics: RouteMetrics::default(),
             },
             Route {
                 name: "default".to_string(),
                 matcher: RouteMatcher::PathPrefix("/".to_string()),
                 pool: pool_default,
                 balancer: Box::new(RoundRobin),
+                metrics: RouteMetrics::default(),
             },
         ]);
 

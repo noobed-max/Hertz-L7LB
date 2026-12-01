@@ -48,20 +48,59 @@ pub fn create_reuseport_listener(addr: SocketAddr) -> std::io::Result<std::net::
 
     // Bind and listen with a large backlog for burst handling
     socket.bind(&addr.into())?;
-    socket.listen(4096)?;
+    // The kernel clamps this to net.core.somaxconn.
+    socket.listen(65_535)?;
 
     Ok(socket.into())
 }
 
-/// Spawn worker threads, one per CPU core, each pinned to a specific core.
+/// Raises the soft open-file limit to the hard limit (capped at 1,048,576).
 ///
-/// Each thread runs its own Tokio runtime and creates its own SO_REUSEPORT
-/// listener on the same address. The kernel distributes connections across
-/// threads without any userspace synchronization.
+/// Every client and backend connection is a file descriptor; the common default soft limit of
+/// 1024 would cap the proxy far below 100k concurrent connections. Returns the new soft limit.
+pub fn raise_fd_limit() -> std::io::Result<u64> {
+    use nix::sys::resource::Resource;
+
+    const CAP: u64 = 1_048_576;
+    let (soft, hard) = nix::sys::resource::getrlimit(Resource::RLIMIT_NOFILE)?;
+    let target = hard.min(CAP).max(soft);
+    if target > soft {
+        nix::sys::resource::setrlimit(Resource::RLIMIT_NOFILE, target, hard)?;
+    }
+    Ok(target)
+}
+
+/// Spawns `num_workers` OS threads, each pinned to its own CPU core, and runs `worker_fn(id)`
+/// on each. Engines create their own per-thread runtime inside `worker_fn`.
+pub fn spawn_pinned_threads<F>(num_workers: usize, worker_fn: F) -> Vec<thread::JoinHandle<()>>
+where
+    F: Fn(usize) + Send + Sync + 'static,
+{
+    let worker_fn = Arc::new(worker_fn);
+    let core_ids = core_affinity::get_core_ids().unwrap_or_default();
+    (0..num_workers)
+        .map(|worker_id| {
+            let worker_fn = Arc::clone(&worker_fn);
+            let core_id = core_ids.get(worker_id).copied();
+            thread::Builder::new()
+                .name(format!("hertz-worker-{worker_id}"))
+                .spawn(move || {
+                    if let Some(core_id) = core_id {
+                        if core_affinity::set_for_current(core_id) {
+                            info!(worker_id, core = ?core_id, "Worker thread pinned to CPU core");
+                        }
+                    }
+                    worker_fn(worker_id);
+                })
+                .expect("failed to spawn worker thread")
+        })
+        .collect()
+}
+
+/// Spawns epoll-engine workers: one pinned thread per core, each with a current-thread Tokio
+/// runtime and its own SO_REUSEPORT listener on `addr`.
 ///
-/// `worker_fn` receives the worker_id and a TcpListener, and returns a Future
-/// that drives the accept loop. The future is awaited inside the per-thread
-/// Tokio runtime — callers must NOT create their own runtime.
+/// `worker_fn` receives the worker id and listener and returns the accept-loop future.
 pub fn spawn_worker_threads<F, Fut>(
     addr: SocketAddr,
     num_workers: usize,
@@ -71,57 +110,25 @@ where
     F: Fn(usize, TcpListener) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = ()> + 'static,
 {
-    let worker_fn = Arc::new(worker_fn);
-
-    // Get available CPU core IDs for pinning
-    let core_ids = core_affinity::get_core_ids().unwrap_or_default();
-
-    (0..num_workers)
-        .map(|worker_id| {
-            let worker_fn = Arc::clone(&worker_fn);
-            let core_id = core_ids.get(worker_id).copied();
-
-            thread::Builder::new()
-                .name(format!("hertz-worker-{}", worker_id))
-                .spawn(move || {
-                    // Pin this thread to a specific CPU core
-                    if let Some(core_id) = core_id {
-                        if core_affinity::set_for_current(core_id) {
-                            info!(
-                                worker_id,
-                                core = ?core_id,
-                                "Worker thread pinned to CPU core"
-                            );
-                        }
-                    }
-
-                    // Create per-thread SO_REUSEPORT socket
-                    let std_listener = match create_reuseport_listener(addr) {
-                        Ok(l) => l,
-                        Err(e) => {
-                            error!(worker_id, error = %e, "Failed to create listener");
-                            return;
-                        }
-                    };
-
-                    // Create per-thread Tokio runtime
-                    // Single-threaded (current_thread) per OS thread = thread-per-core model
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .expect("Failed to create Tokio runtime");
-
-                    rt.block_on(async move {
-                        let listener = TcpListener::from_std(std_listener)
-                            .expect("Failed to convert to Tokio TcpListener");
-
-                        info!(worker_id, addr = %addr, "Worker thread accepting connections");
-                        worker_fn(worker_id, listener).await;
-                    });
-                })
-                .expect("Failed to spawn worker thread")
-        })
-        .collect()
+    spawn_pinned_threads(num_workers, move |worker_id| {
+        let std_listener = match create_reuseport_listener(addr) {
+            Ok(l) => l,
+            Err(e) => {
+                error!(worker_id, error = %e, "Failed to create listener");
+                return;
+            }
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("failed to create Tokio runtime");
+        rt.block_on(async {
+            let listener = TcpListener::from_std(std_listener)
+                .expect("failed to register listener with Tokio");
+            info!(worker_id, addr = %addr, engine = "epoll", "Worker accepting connections");
+            worker_fn(worker_id, listener).await;
+        });
+    })
 }
 
 #[cfg(test)]

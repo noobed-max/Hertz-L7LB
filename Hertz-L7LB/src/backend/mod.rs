@@ -19,6 +19,8 @@ pub struct Backend {
     /// EMA of response time in microseconds × 1000 for precision.
     pub response_time_ema: AtomicU64,
     pub healthy: AtomicBool,
+    /// Pre-registered histogram handle, so the hot path never formats metric labels.
+    pub response_histogram: metrics::Histogram,
 }
 
 impl Backend {
@@ -32,6 +34,10 @@ impl Backend {
             failed_requests: AtomicU64::new(0),
             response_time_ema: AtomicU64::new(0),
             healthy: AtomicBool::new(true),
+            response_histogram: metrics::histogram!(
+                "hertz_backend_response_time_seconds",
+                "backend" => addr.to_string()
+            ),
         }
     }
 

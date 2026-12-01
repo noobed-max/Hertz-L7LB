@@ -55,6 +55,50 @@ pub fn init_prometheus_metrics(admin_addr: SocketAddr) {
     }
 }
 
+/// Metric handles for one route, registered once when the route is built.
+///
+/// Recording through pre-registered handles is a few atomic operations; the free functions
+/// below format label strings on every call and are kept for compatibility only.
+#[derive(Clone)]
+pub struct RouteMetrics {
+    /// Request counters indexed by status class (1xx..5xx).
+    requests_by_class: [metrics::Counter; 5],
+    duration: metrics::Histogram,
+}
+
+impl Default for RouteMetrics {
+    fn default() -> Self {
+        Self {
+            requests_by_class: std::array::from_fn(|_| metrics::Counter::noop()),
+            duration: metrics::Histogram::noop(),
+        }
+    }
+}
+
+impl RouteMetrics {
+    /// Registers the handles for `route` with the installed recorder (no-op without one).
+    pub fn register(route: &str) -> Self {
+        const CLASSES: [&str; 5] = ["1xx", "2xx", "3xx", "4xx", "5xx"];
+        Self {
+            requests_by_class: std::array::from_fn(|i| {
+                counter!(
+                    "hertz_requests_total",
+                    "route" => route.to_string(),
+                    "status_class" => CLASSES[i]
+                )
+            }),
+            duration: histogram!("hertz_request_duration_seconds", "route" => route.to_string()),
+        }
+    }
+
+    /// Records one finished request.
+    pub fn record(&self, status: u16, duration_secs: f64) {
+        let class = usize::from((status / 100).clamp(1, 5)) - 1;
+        self.requests_by_class[class].increment(1);
+        self.duration.record(duration_secs);
+    }
+}
+
 /// Record a completed request.
 pub fn record_request(
     route: &str,

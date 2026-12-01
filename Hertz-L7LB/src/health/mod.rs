@@ -1,14 +1,16 @@
 pub mod circuit_breaker;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::time;
 use tracing::{debug, info, warn};
 
-use crate::backend::{Backend, BackendPool};
+use crate::backend::Backend;
 use crate::config::HealthCheckConfig;
 use crate::health::circuit_breaker::CircuitBreakerManager;
+use crate::state::StateHandle;
 
 /// Passive + Active health checker.
 ///
@@ -31,35 +33,32 @@ impl HealthChecker {
         Arc::clone(&self.circuit_breakers)
     }
 
-    /// Spawn a background health check task for all backends in all pools.
-    pub fn spawn_health_checks(
-        &self,
-        pools: Vec<Arc<BackendPool>>,
-    ) {
-        let config = self.config.clone();
+    /// Spawns the background health-check loop.
+    ///
+    /// Each round reads the backend list and the health-check settings from the current
+    /// runtime state, so backends added or removed by a hot reload are picked up automatically.
+    pub fn spawn_health_checks(&self, state: Arc<StateHandle>) {
         let cb_manager = Arc::clone(&self.circuit_breakers);
+        info!(
+            interval_secs = self.config.interval_secs,
+            timeout_ms = self.config.timeout_ms,
+            threshold = self.config.failure_threshold,
+            "Health checker started"
+        );
 
         tokio::spawn(async move {
-            let interval = Duration::from_secs(config.interval_secs);
-            let timeout = Duration::from_millis(config.timeout_ms);
-            let path = config.path.clone();
-
-            info!(
-                interval_secs = config.interval_secs,
-                timeout_ms = config.timeout_ms,
-                threshold = config.failure_threshold,
-                "Health checker started"
-            );
-
-            let mut ticker = time::interval(interval);
-
             loop {
-                ticker.tick().await;
+                let snapshot = state.load();
+                let config = snapshot.health_check.clone();
+                let timeout = Duration::from_millis(config.timeout_ms);
+                let mut checked: HashSet<usize> = HashSet::new();
 
-                for pool in &pools {
+                for pool in snapshot.route_table.all_pools() {
                     for backend in &pool.backends {
-                        let healthy = check_backend(backend, &path, timeout).await;
-
+                        if !checked.insert(backend.id) {
+                            continue; // shared by several routes; probe once per round
+                        }
+                        let healthy = check_backend(backend, &config.path, timeout).await;
                         if healthy {
                             if !backend.is_healthy() {
                                 info!(
@@ -70,10 +69,8 @@ impl HealthChecker {
                             backend.mark_healthy();
                             cb_manager.record_success(backend.id);
                         } else {
-                            let failures = cb_manager.record_failure(
-                                backend.id,
-                                config.failure_threshold,
-                            );
+                            let failures =
+                                cb_manager.record_failure(backend.id, config.failure_threshold);
                             if failures >= config.failure_threshold {
                                 if backend.is_healthy() {
                                     warn!(
@@ -94,6 +91,8 @@ impl HealthChecker {
                         }
                     }
                 }
+                drop(snapshot);
+                time::sleep(Duration::from_secs(config.interval_secs.max(1))).await;
             }
         });
     }
