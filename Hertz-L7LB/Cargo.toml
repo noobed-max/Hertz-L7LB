@@ -19,7 +19,7 @@ mimalloc = { version = "0.1", default-features = false }
 
 # Socket control
 socket2 = { version = "0.5", features = ["all"] }
-nix = { version = "0.29", features = ["sched", "net"] }
+nix = { version = "0.29", features = ["sched", "net", "resource"] }
 core_affinity = "0.8"
 num_cpus = "1"
 
@@ -60,6 +60,12 @@ anyhow = "1"
 
 # Misc
 uuid = { version = "1", features = ["v4"] }
+httparse = "1"
+hdrhistogram = "7"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# io_uring engine (Linux 5.11+); the epoll engine is used elsewhere.
+tokio-uring = "0.5"
 
 [dev-dependencies]
 tokio-test = "0.4"

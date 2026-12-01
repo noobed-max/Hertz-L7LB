@@ -1,11 +1,13 @@
 # Hertz-L7LB Configuration
-# Hot-reloadable: edit this file while the LB is running and changes
-# take effect immediately (zero-downtime) via ArcSwap atomic pointer swap.
+# Hot-reloadable: edit routes, backends, strategies, rate limits or health checks while the LB is
+# running; they take effect for the next request (zero-downtime, ArcSwap atomic pointer swap).
+# [server] and [telemetry] changes need a restart.
 
 [server]
 listen_addr = "0.0.0.0:3000"
 workers = 4                     # Number of worker threads (default: CPU count)
 admin_addr = "0.0.0.0:9090"    # Prometheus metrics at /metrics
+engine = "io_uring"             # "io_uring" (Linux 5.11+, falls back to epoll) or "epoll"
 
 # ─── Routes ──────────────────────────────────────────────────────────────────
 # Routes are evaluated top-to-bottom. First match wins.
