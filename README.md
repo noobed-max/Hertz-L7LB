@@ -1,251 +1,178 @@
 # Hertz-L7LB
 
-**Hertz-L7LB** is a high-performance, production-ready Layer 7 load balancer built with **Rust**, designed for ultra-low latency and maximum throughput. It implements advanced load balancing algorithms, health checking, TLS termination, and a flexible condition-based routing engine, all while providing first-class telemetry support.
+**Hertz-L7LB** is a Layer 7 (HTTP/1.1) load balancer in Rust. Its data plane runs on
+**Tokio with io_uring** (`tokio-uring`): one worker thread per core, each with its own
+`SO_REUSEPORT` listener and io_uring instance, relaying request and response bodies with **zero
+userspace copies**. It adds expression-based routing, four balancing strategies, health checks with
+circuit breakers, **zero-downtime hot reload**, and **OpenTelemetry tracing with W3C trace-context
+propagation**.
 
-## 🚀 Key Features
+Measured on one laptop (i7-9750H, Linux 6.14, loopback, 2 worker cores):
+**sub-millisecond P99 up to 20,000 req/s** and **110,000 concurrent connections** with zero
+errors. Details, methodology and caveats: [`benchmarking/RESULTS.md`](./benchmarking/RESULTS.md).
 
-### 🎯 Core Architecture
-- **Ultra-Low Latency**: Optimized for minimal overhead with zero-copy memory patterns
-- **Tokio Runtime**: High-performance asynchronous runtime with worker-per-core architecture
-- **io_uring Integration**: Native Linux kernel async I/O for maximum performance
-- **TCP Connection Pooling**: Reuses persistent connections to backends to reduce latency
+## Features
 
-### 🌐 Multi-Protocol Support
-- **HTTP/1.1**: Standard HTTP/1.1 support
-- **HTTP/2**: Full HTTP/2 multiplexing for efficient request handling
-- **TLS Termination**: Secure TLS termination with `rustls` and `aws-lc-rs`
-- **WebSocket Proxying**: Full-duplex WebSocket support with zero-copy forwarding
+### Data plane
+- **io_uring engine (default, Linux 5.11+)**: each worker is an OS thread pinned to a core running
+  a `tokio-uring` runtime (a Tokio current-thread runtime whose socket I/O goes through an
+  io_uring instance owned by that thread). Falls back to the epoll engine automatically if
+  io_uring is unavailable (for example blocked by a container seccomp profile).
+- **Zero-copy relay**: io_uring operations own their buffers, so a buffer filled by a `read` on one
+  socket is handed unchanged to a `write` on the other. Request bodies, response heads and response
+  bodies are never `memcpy`'d in userspace; only the rewritten request head is serialized, and it is
+  sent together with already-buffered body bytes in one `writev`.
+- **Thread-per-core, shared-nothing**: per-worker listeners (`SO_REUSEPORT`, kernel load
+  distribution), per-worker backend connection pools and buffer pools; no locks on the hot path.
+- **100k+ concurrent connections**: idle connections hold a 1 KiB buffer (grown on demand, shrunk
+  back after use), the open-file limit is raised at startup, and backend connections are capped per
+  backend per worker so request bursts queue instead of overflowing the backend's accept queue.
+- **HTTP/1.1 proxying**: keep-alive, pipelining, chunked and `Content-Length` bodies in both
+  directions, `Expect: 100-continue`, interim 1xx responses, hop-by-hop header removal,
+  `X-Forwarded-For`, rejection of ambiguous framing (TE+CL, conflicting CL), and one safe retry of
+  idempotent requests when a pooled backend connection turns out to be closed.
+- **Timeouts**: idle keep-alive, request-head (slowloris), backend connect, backend response.
+- **epoll engine**: Tokio + hyper, same routing, reload and tracing; used as the fallback.
 
-### 📊 Load Balancing Algorithms
-- **Round Robin**: Distributes traffic evenly across available backends
-- **Peak EWMA**: Exponentially weighted moving average to avoid overloaded servers
-- **Least Connections**: Routes to the backend with the fewest active connections
-- **IP Hash**: Consistent hashing that maps client IPs to specific backends
+### Load balancing and health
+- Strategies: **round robin**, **least connections**, **IP hash**, **peak EWMA**.
+- **Active health checks** (HTTP probes) and **per-backend circuit breakers**.
+- Backends keep their identity, health and latency statistics across reloads.
 
-### 🧪 Health Checking
-- **Active Probes**: HTTP/HTTPS health checks at configurable intervals
-- **Circuit Breaker**: Automatically stops sending traffic to unhealthy backends
-- **Passive Checks**: Monitors connection errors and response times
-- **Graceful Recovery**: Gradually reintroduces healthy backends to avoid thundering herd
+### Routing
+- First-match route table with path-prefix matchers or a compiled **expression language**:
+  `path:/api AND method:POST`, `header:X-Region == eu`, `query:v == 2`, `path_regex:^/u/\d+$`,
+  `NOT`, `OR`, parentheses. Expressions compile once at load time.
 
-### 🔒 Security & Performance
-- **TLS Termination**: Offload SSL/TLS processing from backend servers
-- **Hot Reloading**: Secure hot-reload of configuration without dropping connections
-- **Rate Limiting**: Per-client rate limiting with token bucket algorithm
-- **Header Validation**: Enforces maximum header size and limits header count
+### Hot reload (zero-downtime)
+- Edit the config file while running. The watcher debounces editor saves, validates the new file
+  (an invalid file is logged and ignored), rebuilds routes, backends, strategies, matchers, rate
+  limits and health-check settings, and publishes them with one atomic pointer swap (`ArcSwap`).
+- Every request uses one snapshot from start to finish; listeners and open connections are never
+  touched, so nothing is dropped. `[server]` and `[telemetry]` changes need a restart (logged).
 
-### ⚙️ Routing Engine
-- **Condition Expressions**: Powerful expression language for flexible routing logic
-- **Header Matching**: Route based on HTTP headers (exact match, prefix, regex)
-- **Path Matching**: URL path prefix matching
-- **Query Parameters**: Route based on query string parameters
-- **Method Routing**: Route based on HTTP method (GET, POST, etc.)
-- **Catch-All**: Fallback route for unmatched requests
+### Observability
+- **OpenTelemetry**: OTLP/gRPC span export with parent-based sampling; each request gets a server
+  span parented on the client's `traceparent`, and that span's context is injected into the request
+  sent to the backend, so backend spans join the client's trace.
+- **Prometheus** metrics on the admin address (`/metrics`): requests by route and status class,
+  request duration per route, backend response time. Handles are registered once, so recording a
+  request does not format label strings.
 
-###  observability
-- **OpenTelemetry Integration**: Full OpenTelemetry (OTel) support
-- **Metrics Export**: Prometheus metrics via `metrics` crate
-- **Tracing**: Structured logging with `tracing` crate
-- **Context Propagation**: Automatic trace context propagation across request lifecycle
+### Rate limiting
+- Per-client-IP token bucket (`token_bucket`), or `none`.
 
-### ⚡ Advanced Features
-- **Vectorized I/O**: Uses `readv`/`writev` for efficient data transfer
-- **Buffer Pooling**: Reusable byte buffers to reduce allocations
-- **Vectored Headers**: Stores headers in `SmallVec` for stack allocation
-- **Error Handling**: Comprehensive error handling with custom error types
+### Not implemented
+TLS termination, HTTP/2, and protocol upgrades (WebSocket) are not implemented. The io_uring engine
+answers upgrade requests with `501`.
 
-## 📊 Benchmarks
+## Benchmarks
 
-Hertz-L7LB has been benchmarked against industry-standard load balancers to ensure production-ready performance. Below is a comparison against **Pingora** (Cloudflare's Rust-based proxy) under various load conditions. 
+Single machine, loopback, every process pinned to its own physical cores (2 load-balancer workers),
+open-loop constant-rate load with coordinated-omission correction. P99 latency, two runs:
 
-*Note: BFE was also evaluated but experienced high error rates under stress, so the primary comparison is with Pingora, which successfully handled the load with zero errors.*
-
-### 🚀 Burst Throughput (wrk)
-| Load Balancer | Concurrency | Requests/sec | P50 Latency | Errors |
-|---|---|---|---|---|
-| Hertz-L7LB | 100 | 16,338.11 | 7.09ms | 0 |
-| Pingora | 100 | 22,879.13 | 4.35ms | 0 |
-
-### ⏱️ Constant-Rate Latency (vegeta at 5,000 req/s)
-| Load Balancer | Mean Latency | P99 Latency | Success Rate |
+| Rate (req/s) | Direct to backend | **Hertz io_uring** | Hertz epoll |
 |---|---|---|---|
-| Hertz-L7LB | 320.56µs | 1.57ms | 100% |
-| Pingora | 318.39µs | 2.40ms | 100% |
+| 5,000 | 218 / 363 µs | **375 / 318 µs** | 410 µs / 4.0 ms |
+| 10,000 | 202 / 361 µs | **482 / 817 µs** | 417 µs / 2.9 ms |
+| 20,000 | 401 / 482 µs | **578 / 755 µs** | 3.1 / 7.4 ms |
+| 40,000 | 983 / 920 µs | 1.25 / 3.36 ms | 69 / 59 ms |
 
-Hertz-L7LB matches Pingora closely in zero-error latency (both ~320µs mean latency at 5k RPS), making it highly competitive for ultra-low latency workloads.
+Concurrent connections (io_uring engine, 2 workers): **110,000 connections held open at once,
+0 connect errors, 325,929 requests served, 0 failures**, load balancer RSS 809 MiB.
 
-### 📐 Benchmark Architecture
+Reproduce:
+```bash
+cd Hertz-L7LB && cargo build --release --bins && cd ..
+./benchmarking/local/bench_latency.sh            # 5k/10k/20k/40k req/s, three setups
+./benchmarking/local/bench_connections.sh        # 110k concurrent connections
+```
+The `benchmarking/` Docker suite compares against Pingora; its numbers in
+`benchmarking/README.md` predate the io_uring engine.
 
-```text
-                         ┌──────────────────────┐
-                         │   Benchmark Client    │
-                         │  (wrk / hey / vegeta) │
-                         └──────────┬───────────┘
-                                    │
-                    ┌───────────────┼───────────────┐
-                    │               │               │
-              ┌─────▼─────┐  ┌─────▼─────┐  ┌─────▼─────┐
-              │ Hertz-L7LB│  │  Pingora   │  │    BFE    │
-              │  :3000    │  │   :6188    │  │   :8080   │
-              │  (Rust)   │  │   (Rust)   │  │   (Go)    │
-              └─────┬─────┘  └─────┬─────┘  └─────┬─────┘
-                    │               │               │
-                    └───────────────┼───────────────┘
-                                    │
-                    ┌───────────────┼───────────────┐
-                    │               │               │
-              ┌─────▼─────┐  ┌─────▼─────┐  ┌─────▼─────┐
-              │  Nginx    │  │  Nginx    │  │  Nginx    │
-              │  :8081    │  │  :8082    │  │  :8083    │
-              │ (Docker)  │  │ (Docker)  │  │ (Docker)  │
-              └───────────┘  └───────────┘  └───────────┘
+## Getting started
+
+Requirements: Rust 1.85+, Linux 5.11+ for the io_uring engine (other platforms use epoll).
+
+```bash
+cd Hertz-L7LB
+cargo build --release
+cargo test                      # unit, integration and end-to-end tests (both engines)
+./target/release/hertz-l7lb config.toml
 ```
 
-For full details and reproduction steps, see the [Benchmarking Suite](./benchmarking/README.md).
+Tools built alongside the load balancer:
+- `hertz-backend`: a small, fast HTTP/1.1 backend for tests and benchmarks.
+- `hertz-loadgen`: `latency` (fixed-rate, coordinated-omission corrected) and `connections`
+  (hold N concurrent connections) modes.
 
-## 🛠️ Getting Started
+`docker-compose.yml` starts the load balancer with Jaeger and Prometheus.
 
-### Prerequisites
-- **Rust**: 1.85.1 or higher
-- **Linux**: 5.11+ kernel for io_uring support (optimized mode)
-
-### Installation
-
-1. **Clone the repository**
-   ```bash
-   git clone <repository-url>
-   cd Hertz-L7LB
-   ```
-
-2. **Build the project**
-   ```bash
-   cargo build
-   ```
-
-3. **Run tests**
-   ```bash
-   cargo test
-   ```
-
-### Quick Start
-
-#### 1. Create a configuration file
-Create a TOML configuration file (e.g., `config.toml`) with the desired settings:
+## Configuration
 
 ```toml
 [server]
-listen_addr = "[IP_ADDRESS]"
-max_clients = 2048
-max_idle_duration_ms = 60000
+listen_addr = "0.0.0.0:3000"
+workers = 4                          # default: number of CPUs
+admin_addr = "0.0.0.0:9090"          # Prometheus /metrics
+engine = "io_uring"                  # or "epoll"
+idle_timeout_ms = 60000              # idle keep-alive client connections
+header_timeout_ms = 10000            # complete request head after its first byte
+upstream_connect_timeout_ms = 1000
+upstream_timeout_ms = 30000          # max gap between bytes from a backend
+max_upstream_per_backend = 256       # open backend connections per backend, per worker
+max_idle_upstream_per_backend = 256  # idle keep-alive backend connections kept, per worker
 
-[tls]
-cert_file = "/path/to/cert.pem"
-key_file = "/path/to/key.pem"
+[[routes]]                           # evaluated top to bottom, first match wins
+name = "uploads"
+expression = "method:POST AND path:/upload"
+strategy = "least_conn"              # round_robin | least_conn | ip_hash | peak_ewma
+[[routes.backends]]
+addr = "127.0.0.1:8083"
+weight = 1
 
-[load_balancer]
-backends = [
-    { id = "server-1", addr = "[IP_ADDRESS]", weight = 1 },
-    { id = "server-2", addr = "[IP_ADDRESS]", weight = 1 },
-    { id = "server-3", addr = "[IP_ADDRESS]", weight = 1 },
-]
-strategy = "peak_ewma"
+[[routes]]
+name = "default"
+path_prefix = "/"
+[[routes.backends]]
+addr = "127.0.0.1:8080"
 
-[health_checks]
-enabled = true
-interval_ms = 5000
-timeout_ms = 2000
-max_retries = 3
+[health_check]
+interval_secs = 10
+timeout_ms = 3000
+failure_threshold = 5
+path = "/health"
 
 [rate_limit]
-burst_limit = 100
-refill_interval_ms = 1000
+strategy = "token_bucket"            # or "none"
+limit = 100                          # requests per second per client IP
+burst = 150
 
 [telemetry]
-enabled = true
-endpoint = "http://[IP_ADDRESS]/v1/traces"
+otel_enabled = false
+otel_endpoint = "http://localhost:4317"
+prometheus_enabled = true
+sample_rate = 0.1                    # root traces; incoming sampled traces are always kept
 ```
 
-#### 2. Run with configuration
-
-```bash
-cargo run -- --config config.toml
-```
-
-#### 3. Use Docker
-
-The project includes a `docker-compose.yml` for easy deployment with observability tools:
-
-```bash
-# Start with Jaeger and Prometheus
-docker-compose up -d
-
-# View logs
-docker-compose logs -f
-
-# Stop and remove
-docker-compose down
-```
-
-### Example Usage
-
-#### Basic HTTP server
-```bash
-cargo run -- --config ./examples/basic-http.toml
-```
-
-#### TLS-terminated server
-```bash
-cargo run -- --config ./examples/tls-termination.toml
-```
-
-#### Advanced routing
-```bash
-cargo run -- --config ./examples/advanced-routing.toml
-```
-
-## 📁 Project Structure
+## Project structure
 
 ```
 Hertz-L7LB/
 ├── src/
-│   ├── config/        # Configuration management and hot-reload
-│   ├── balancer/      # Load balancing algorithms
-│   ├── circuit/       # Circuit breaker implementation
-│   ├── health/        # Health checking and probes
-│   ├── proxy/         # HTTP/WebSocket proxy implementation
-│   ├── protocol/      # Protocol detection and handling
-│   ├── runtime/       # Tokio runtime and worker management
-│   ├── router/        # Routing engine with condition expressions
-│   ├── telemetry/     # OpenTelemetry metrics and tracing
-│   ├── tls/           # TLS termination with rustls
-│   └── main.rs        # Application entry point
-├── examples/          # Sample configuration files
-├── benches/           # Benchmarks using criterion
-└── tests/             # Unit and integration tests
+│   ├── uring/         # io_uring engine: workers, zero-copy connection relay, pools
+│   ├── proxy/         # epoll engine (Tokio + hyper)
+│   ├── http1.rs       # HTTP/1.1 head parsing, body framing, chunked tracking, head rewriting
+│   ├── state.rs       # hot-reloadable runtime state (ArcSwap)
+│   ├── server.rs      # startup, engine selection, shutdown
+│   ├── config/        # TOML config and the file watcher
+│   ├── router/        # route table and expression compiler
+│   ├── balancer/      # round robin, least connections, IP hash, peak EWMA
+│   ├── health/        # active health checks and circuit breakers
+│   ├── ratelimit/     # token bucket
+│   ├── runtime/       # SO_REUSEPORT listeners, pinned worker threads, fd limit
+│   ├── telemetry/     # tracing, OTLP export, trace propagation, Prometheus metrics
+│   └── bin/           # hertz-backend, hertz-loadgen
+├── tests/             # integration and end-to-end tests
+└── benches/           # criterion micro-benchmarks
 ```
-
-## 📋 Configuration Reference
-
-### `[server]`
-- `listen_addr` (string): Address to listen on (e.g., `"[IP_ADDRESS]"`)
-- `max_clients` (u32): Maximum number of concurrent connections (default: 2048)
-- `max_idle_duration_ms` (u64): Max idle connection duration in ms (default: 60000)
-
-### `[tls]`
-- `cert_file` (string): Path to TLS certificate file
-- `key_file` (string): Path to TLS private key file
-- `http2_enabled` (bool): Enable HTTP/2 support (default: true)
-- `ocsp_stapling_enabled` (bool): Enable OCSP stapling (default: true)
-
-### `[load_balancer]`
-- `backends` (array): Array of backend server configurations
-  - `id` (string): Unique backend identifier
-  - `addr` (string): Backend address (e.g., `"[IP_ADDRESS]"`)
-  - `weight` (u32): Load balancing weight (default: 1)
-- `strategy` (string): Load balancing strategy (`round_robin`, `peak_ewma`, `least_connections`, `ip_hash`) (default: `peak_ewma`)
-
-### `[health_checks]`
-- `enabled` (bool): Enable health checks (default: true)
-- `interval_ms` (u64): Health check interval in milliseconds (default: 5000)
-- `timeout_ms` (u64): Health check timeout in milliseconds (default: 2000)
-- `max_retries` (u32): Number of retries before marking as unhealthy (default: 
